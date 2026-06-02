@@ -1,5 +1,7 @@
 # NCCL
 
+> **Fork of NVIDIA NCCL** patched to run RDMA collectives on direct-connect DGX Spark rings: three GB10 boxes cabled in a triangle, no switch. About 130 Gbps all-reduce over RoCE, where stock NCCL won't connect at all. Details: **[DGX-SPARK-RING.md](DGX-SPARK-RING.md)**.
+
 Optimized primitives for inter-GPU communication.
 
 ## Introduction
