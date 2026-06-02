@@ -5,6 +5,9 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
+/* Modified 2026 by Seunghwan Yoon: NCCL_NET_HANDLE_MAXSIZE 128->192 to fit
+ * per-NIC GIDs for dual-rail subnet-aware routing. See DGX-SPARK-RING.md. */
+
 #ifndef NCCL_NET_H_
 #define NCCL_NET_H_
 
@@ -13,7 +16,7 @@
 #include "nccl_device/net_device.h"
 #include <stdint.h>
 
-#define NCCL_NET_HANDLE_MAXSIZE 128
+#define NCCL_NET_HANDLE_MAXSIZE 192
 //Maximum value NCCL can accept for maxP2pBytes and maxCollBytes net properties
 #define NCCL_MAX_NET_SIZE_BYTES (1*1024*1024*1024*1024L)
 #define NCCL_NET_OPTIONAL_RECV_COMPLETION 0x1
