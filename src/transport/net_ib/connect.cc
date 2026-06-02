@@ -5,6 +5,10 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
+/* Modified 2026 by Seunghwan Yoon: dual-rail subnet-aware device selection
+ * for cross-wired direct-connect DGX Spark rings (ncclIbFindDevBySubnet,
+ * ncclIbListen). */
+
 #include "connect.h"
 #include "common.h"
 #include "p2p_resiliency.h"
@@ -48,7 +52,7 @@ struct ncclIbHandle {
   // GIDs of the listener's device PFs, used by the connector to find a local
   // NIC on the same subnet (for multi-subnet RoCE direct-connect topologies).
   // Zero-valued slots are ignored (validGid() returns false).
-  union ibv_gid listenGids[2];
+  union ibv_gid listenGids[NCCL_IB_MAX_DEVS_PER_NIC];
 };
 
 NCCL_PARAM(IbQpsPerConn, "IB_QPS_PER_CONNECTION", 1);
@@ -438,11 +442,12 @@ static bool ncclIbSubnetMatchesAny(union ibv_gid* localGid, union ibv_gid* remot
 }
 
 // Given remote GIDs (one per PF on the remote side), find a local merged IB
-// device that shares a subnet with any of them. Returns defaultDev if no
-// better match is found, preserving existing behavior for single-subnet and
-// IB deployments.
-// Checks the default device first to preserve NIC Fusion when all PFs in
-// the fused device can reach the peer (e.g., 2-node or switch setup).
+// device that shares a subnet with any of them. Returns defaultDev unchanged
+// for single-subnet and IB deployments (no valid remote GID). Among the
+// devices that fully reach the peer it prefers the most-PF device, so a fused
+// vdevice (2-node / switch) keeps its NIC Fusion bandwidth; when several
+// equal-PF devices reach the peer (cross-wired direct ring) it spreads across
+// them to use both rails.
 static int ncclIbFindDevBySubnet(union ibv_gid* remoteGids, int nRemoteGids, int defaultDev) {
   // Quick check: if no remote GID is valid, nothing to do.
   bool anyValid = false;
@@ -451,11 +456,14 @@ static int ncclIbFindDevBySubnet(union ibv_gid* remoteGids, int nRemoteGids, int
   }
   if (!anyValid) return defaultDev;
 
-  // First: check if the default device already works. If ALL its RoCE PFs
-  // match some remote GID's subnet, keep it — this preserves NIC Fusion
-  // bandwidth when both ports connect to the same destination.
-  if (defaultDev >= 0 && defaultDev < ncclNMergedIbDevs) {
-    struct ncclIbMergedDev* mDev = ncclIbMergedDevs + defaultDev;
+  // Gather every merged device all of whose RoCE PFs sit on a subnet reachable
+  // from some remote GID ("fully reachable"), tracking the highest PF count.
+  // Preferring the most-PF devices keeps NIC Fusion intact: a fused multi-PF
+  // vdevice that fully reaches the peer (switch or 2-node setups) outranks a
+  // single-PF vdevice, so its fused bandwidth is not lost.
+  int cands[MAX_IB_VDEVS]; int nCands = 0; int bestPfs = 0;
+  for (int devIdx = 0; devIdx < ncclNMergedIbDevs; devIdx++) {
+    struct ncclIbMergedDev* mDev = ncclIbMergedDevs + devIdx;
     int checked = 0, matched = 0;
     for (int i = 0; i < mDev->vProps.ndevs; i++) {
       int ibDevN = mDev->vProps.devs[i];
@@ -469,31 +477,33 @@ static int ncclIbFindDevBySubnet(union ibv_gid* remoteGids, int nRemoteGids, int
       checked++;
       if (validGid(&localGid) && ncclIbSubnetMatchesAny(&localGid, remoteGids, nRemoteGids)) matched++;
     }
-    if (checked > 0 && matched == checked) return defaultDev;
-  }
-
-  // Default device can't fully reach the peer (e.g., NIC Fusion fused PFs on
-  // different subnets, or the device is on the wrong subnet entirely).
-  // Search for a device where a PF matches any remote GID's subnet.
-  for (int devIdx = 0; devIdx < ncclNMergedIbDevs; devIdx++) {
-    if (devIdx == defaultDev) continue;
-    struct ncclIbMergedDev* mDev = ncclIbMergedDevs + devIdx;
-    for (int i = 0; i < mDev->vProps.ndevs; i++) {
-      int ibDevN = mDev->vProps.devs[i];
-      ncclIbDev* ibDev = ncclIbDevs + ibDevN;
-      if (ibDev->portAttr.link_layer != IBV_LINK_LAYER_ETHERNET) continue;
-      int gidIndex = 0;
-      union ibv_gid localGid;
-      memset(&localGid, 0, sizeof(localGid));
-      if (ncclIbGetGidIndex(ibDev->context, ibDev->portNum, &ibDev->portAttr, &gidIndex) != ncclSuccess) continue;
-      if (wrap_ibv_query_gid(ibDev->context, ibDev->portNum, gidIndex, &localGid) != ncclSuccess) continue;
-      if (validGid(&localGid) && ncclIbSubnetMatchesAny(&localGid, remoteGids, nRemoteGids)) {
-        INFO(NCCL_NET, "NET/IB: Subnet-aware routing: overriding dev %d with dev %d", defaultDev, devIdx);
-        return devIdx;
-      }
+    if (checked > 0 && matched == checked) {
+      if (checked > bestPfs) { bestPfs = checked; nCands = 0; }
+      if (checked == bestPfs) cands[nCands++] = devIdx;
     }
   }
-  return defaultDev;
+  if (nCands == 0) return defaultDev;
+
+  // Exactly one best candidate: a fused multi-rail vdevice, or the single NIC
+  // that reaches the peer. Return it. This reproduces the original
+  // fusion-preserving / first-match behavior and is fully deterministic.
+  if (nCands == 1) {
+    if (cands[0] != defaultDev)
+      INFO(NCCL_NET, "NET/IB: Subnet-aware routing: overriding dev %d with dev %d", defaultDev, cands[0]);
+    return cands[0];
+  }
+
+  // Several equal-PF candidates reach the peer: the cross-wired direct ring,
+  // where two same-direction single-port NICs on distinct subnets both face
+  // this neighbor. Spread channels across them to use both rails. Key the
+  // choice on defaultDev so it inherits NCCL's per-channel device round-robin
+  // with no global mutable state; the accept side sees one GID per connection
+  // (nCands==1 there) and so stays consistent with the rail the sender chose.
+  // Assumes each direct link is its own subnet.
+  int chosen = cands[(unsigned)defaultDev % (unsigned)nCands];
+  if (chosen != defaultDev)
+    INFO(NCCL_NET, "NET/IB: Subnet-aware routing: dev %d -> %d (%d rails)", defaultDev, chosen, nCands);
+  return chosen;
 }
 
 ncclResult_t ncclIbListen(void* ctx, int dev, void* opaqueHandle, void** listenComm) {
@@ -511,11 +521,12 @@ ncclResult_t ncclIbListen(void* ctx, int dev, void* opaqueHandle, void** listenC
 
   // Embed GIDs of all PFs in the handle so the connector can find a local NIC
   // on the same subnet as any of our ports.
-  if (ncclParamIbSubnetAwareRouting() && dev < ncclNMergedIbDevs) {
-    struct ncclIbMergedDev* mDev = ncclIbMergedDevs + dev;
+  if (ncclParamIbSubnetAwareRouting()) {
+    // GB10 cross-wired ring: ignore mDev merging (which is 1-NIC per virtual
+    // dev in this setup) and broadcast GIDs for ALL physical RoCE NICs so the
+    // peer connector can match its own NIC by subnet.
     int gidSlot = 0;
-    for (int i = 0; i < mDev->vProps.ndevs && gidSlot < 2; i++) {
-      int ibDevN = mDev->vProps.devs[i];
+    for (int ibDevN = 0; ibDevN < ncclNIbDevs && gidSlot < NCCL_IB_MAX_DEVS_PER_NIC; ibDevN++) {
       ncclIbDev* ibDev = ncclIbDevs + ibDevN;
       if (ibDev->portAttr.link_layer != IBV_LINK_LAYER_ETHERNET) continue;
       int gidIndex;
@@ -643,7 +654,7 @@ ncclResult_t ncclIbConnect(void* ctx, int dev, void* opaqueHandle, void** sendCo
   // handle) to find a local NIC on the same subnet as the remote peer.
   // For single-subnet or IB deployments, all GIDs are zero → returns dev unchanged.
   if (ncclParamIbSubnetAwareRouting())
-    dev = ncclIbFindDevBySubnet(handle->listenGids, 2, dev);
+    dev = ncclIbFindDevBySubnet(handle->listenGids, NCCL_IB_MAX_DEVS_PER_NIC, dev);
 
   struct ncclIbCommStage* stage = &handle->stage;
   struct ncclIbSendComm* comm = (struct ncclIbSendComm*)stage->comm;

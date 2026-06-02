@@ -5,6 +5,9 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
+/* Modified 2026 by Seunghwan Yoon: NCCL_NET_HANDLE_MAXSIZE 128->192 to fit
+ * per-NIC GIDs for dual-rail subnet-aware routing. */
+
 #ifndef NET_H_
 #define NET_H_
 
@@ -15,7 +18,7 @@
 #include "net_device.h"
 #include "common.h"
 
-#define NCCL_NET_HANDLE_MAXSIZE 128
+#define NCCL_NET_HANDLE_MAXSIZE 192
 #define NCCL_MAX_NET_SIZE_BYTES (1*1024*1024*1024*1024L) //1TB
 #define NCCL_NET_OPTIONAL_RECV_COMPLETION 0x1
 
